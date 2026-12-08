@@ -466,6 +466,44 @@ thread_local! {
     /// The name of the pipeline [`pipeline`] was last asked for on this
     /// thread ([`take_last_name`]).
     static LAST_NAME: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// How the creation [`pipeline`] last made on this thread went
+    /// ([`take_last_creation`]).
+    static LAST_CREATION: std::cell::Cell<Option<Creation>> = const { std::cell::Cell::new(None) };
+}
+
+/// How [`pipeline`] created a pipeline, and the time in the driver's
+/// creation calls (both, where a blob was refused and it compiled after).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Creation {
+    pub(crate) how: CreatedHow,
+    pub(crate) driver: Duration,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CreatedHow {
+    /// From its cached blob.
+    Blob,
+    /// Compiled: no blob, or a damaged one.
+    Compiled,
+    /// Its blob refused by the driver, then compiled.
+    Refused,
+}
+
+impl CreatedHow {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            CreatedHow::Blob => "blob",
+            CreatedHow::Compiled => "compiled",
+            CreatedHow::Refused => "blob refused, compiled",
+        }
+    }
+}
+
+/// How the pipeline [`pipeline`] last created on this thread was made,
+/// taken (so `None` until it creates another; also `None` for one passed
+/// over or whose creation failed).
+pub(crate) fn take_last_creation() -> Option<Creation> {
+    LAST_CREATION.take()
 }
 
 /// The name on disk of the pipeline [`pipeline`] was last asked for on this
@@ -694,12 +732,15 @@ fn pipeline_in<T>(
     cached_blob: impl FnOnce(&T) -> windows::core::Result<Arc<[u8]>>,
 ) -> windows::core::Result<T> {
     LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
+    LAST_CREATION.set(None);
     if WARMING.get().0 && kind != "compute" && store.is_some_and(|store| store.on_disk(name)) {
         WARMING.set((true, true));
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
+    // The driver's time on a blob it refused (`CreatedHow::Refused`).
+    let mut refused_driver: Option<Duration> = None;
     let (found, replace) = match store.map_or(Found::Absent, |store| read(store, name)) {
         Found::Blob(blob) => {
             let created = Instant::now();
@@ -712,6 +753,7 @@ fn pipeline_in<T>(
                     let driver = created.elapsed();
                     COUNTS.with_blob[kind].add(driver);
                     note_in_play(true, driver);
+                    LAST_CREATION.set(Some(Creation { how: CreatedHow::Blob, driver }));
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);
                     crate::host::trail(|| {
@@ -724,6 +766,7 @@ fn pipeline_in<T>(
                     return Ok(pso);
                 }
                 Err(e) => {
+                    refused_driver = Some(created.elapsed());
                     let first = {
                         let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
                         let first = refused.is_empty();
@@ -759,6 +802,10 @@ fn pipeline_in<T>(
     let driver = created.elapsed();
     COUNTS.without[kind].add(driver);
     note_in_play(false, driver);
+    LAST_CREATION.set(Some(match refused_driver {
+        Some(refused) => Creation { how: CreatedHow::Refused, driver: refused + driver },
+        None => Creation { how: CreatedHow::Compiled, driver },
+    }));
     MADE.fetch_add(1, Relaxed);
     crate::host::trail(|| {
         format!(

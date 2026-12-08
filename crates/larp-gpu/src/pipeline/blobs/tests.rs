@@ -508,3 +508,30 @@ fn in_play_splits_creations_from_their_blob_and_compiled() {
     driver.assert_calls(&[Call::Accepted(BLOB_A)]);
     assert_eq!(in_play_counts(), (from_blob, compiled));
 }
+
+/// A wait for a worker's make says how the driver created the pipeline
+/// (`super::super::make::MakeReport`): compiled, from its blob, or compiled
+/// after the driver refused its blob, and nothing for one passed over.
+#[test]
+fn the_last_creation_on_a_thread_says_how_the_driver_made_it() {
+    let scratch = Scratch::new();
+    let driver = Driver::default();
+    let first_run = disk(&scratch.0, A);
+    let _ = take_last_creation();
+    assert!(!driver.request(&first_run, BLOB_A, false));
+    assert_eq!(take_last_creation().map(|c| c.how), Some(CreatedHow::Compiled));
+    assert_eq!(take_last_creation(), None, "taken once");
+    await_persistence(&first_run, BLOB_A);
+    drop(first_run);
+
+    let store = disk(&scratch.0, A);
+    assert!(!driver.request(&store, BLOB_A, false));
+    assert_eq!(take_last_creation().map(|c| c.how), Some(CreatedHow::Blob));
+
+    assert!(driver.request(&store, BLOB_A, true));
+    assert_eq!(take_last_creation(), None, "passed over for its blob: no creation");
+
+    assert!(!driver.request(&store, BLOB_B, false));
+    assert_eq!(take_last_creation().map(|c| c.how), Some(CreatedHow::Refused));
+    driver.0.take();
+}

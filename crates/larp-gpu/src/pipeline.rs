@@ -329,7 +329,20 @@ fn timed(cell: &OnceLock<Option<Translated>>, init: impl FnOnce() -> Option<Tran
     });
     let ns = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
     TRANSLATION_NS[usize::from(!made_here)].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+    TRANSLATED_HERE_NS.with(|here| here.set(here.get().saturating_add(ns)));
     t.as_ref()
+}
+
+thread_local! {
+    /// This thread's time having translations made or waiting for another
+    /// thread's ([`timed`]), since [`take_translation_ns`] last took it.
+    static TRANSLATED_HERE_NS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// This thread's translation time since this was last called (`make`'s
+/// per-pipeline report).
+pub(crate) fn take_translation_ns() -> u64 {
+    TRANSLATED_HERE_NS.with(|here| here.replace(0))
 }
 
 /// Whether the console depth-tests the pixel program of `container` before it

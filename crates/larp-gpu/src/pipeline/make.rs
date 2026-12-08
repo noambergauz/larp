@@ -71,9 +71,51 @@ pub(crate) struct Pending {
     /// one-time draw unknown to [`Pending::lasting`] can only be lost once
     /// per pipeline, not forever (#335).
     dropped_once: AtomicBool,
+    /// Its draws were skipped in play while a worker made it
+    /// ([`skips_until_made`]); cleared, and said, at its first draw once made.
+    skipped_in_play: AtomicBool,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
+    /// What its last make took and did ([`Pending::make_reported`]), for the
+    /// line of a title thread that waited for it ([`wait_for`]).
+    report: Mutex<Option<MakeReport>>,
+}
+
+/// What one make of a pipeline took and did ([`Pending::make_reported`]):
+/// a wait for a worker's make is otherwise one number, with no way to tell
+/// a load from its blob from a compile, or either from its translation.
+#[derive(Clone, Copy, Debug)]
+struct MakeReport {
+    began: Instant,
+    took: Duration,
+    /// Its shaders' translations, made or waited for on the maker's thread.
+    translation: Duration,
+    /// The driver's creation call, and how (`None`: no creation, e.g. it
+    /// was passed over for its blob, refused or left out).
+    creation: Option<super::blobs::Creation>,
+    by_worker: bool,
+    /// A draw or dispatch had asked for it when its make began.
+    asked: bool,
+}
+
+impl MakeReport {
+    /// The report's fields for the wait line: when the make began relative
+    /// to the wait's start (ms, negative: before), what it took, its
+    /// translation, the driver's call and how it created it.
+    fn fields(&self, wait_began: Instant) -> (f64, f64, f64, f64, &'static str) {
+        let signed_ms = |a: Instant, b: Instant| match a.checked_duration_since(b) {
+            Some(d) => d.as_secs_f64() * 1e3,
+            None => -(b.duration_since(a).as_secs_f64() * 1e3),
+        };
+        (
+            signed_ms(self.began, wait_began),
+            self.took.as_secs_f64() * 1e3,
+            self.translation.as_secs_f64() * 1e3,
+            self.creation.map_or(0.0, |c| c.driver.as_secs_f64() * 1e3),
+            self.creation.map_or("none", |c| c.how.label()),
+        )
+    }
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -107,7 +149,9 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
+            skipped_in_play: AtomicBool::new(false),
             base: None,
+            report: Mutex::new(None),
         }
     }
 
@@ -128,13 +172,37 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
+            skipped_in_play: AtomicBool::new(false),
             base: Some(base.clone()),
+            report: Mutex::new(None),
         }
     }
 
     /// What identifies it across runs ([`key_of`]).
     pub(crate) fn key(&self) -> &str {
         &self.key
+    }
+
+    /// [`Pending::make`], keeping what it took and did ([`MakeReport`]) when
+    /// it ran (not for one made already).
+    fn make_reported(&self, by_worker: bool) {
+        if self.made.get().is_some() {
+            return;
+        }
+        let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
+        let _ = super::take_translation_ns();
+        let _ = super::blobs::take_last_creation();
+        let began = Instant::now();
+        self.make();
+        let report = MakeReport {
+            began,
+            took: began.elapsed(),
+            translation: Duration::from_nanos(super::take_translation_ns()),
+            creation: super::blobs::take_last_creation(),
+            by_worker,
+            asked,
+        };
+        *self.report.lock().unwrap_or_else(|e| e.into_inner()) = Some(report);
     }
 
     /// Makes the host pipeline, and keeps it if it is a compute pipeline,
@@ -662,41 +730,63 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
-        match budgeted_wait(
+        if skips_until_made(
+            amd_host(),
+            PHASES_DONE_MS.load(Ordering::Relaxed),
+            crate::host::now_ms(),
+            holding_input(),
             p.lasting(),
             p.base.is_some(),
-            p.dropped_once.load(Ordering::Relaxed),
-            pipeline_wait_budget(),
-            quad_variant_waits(),
         ) {
-            BudgetedWait::SkipQuadVariant => {
-                // `quad_mask` variant: `draw::State::quad_pipeline` seamlessly falls
-                // back to the already-compiled `base` pipeline while workers compile
-                // this variant in the background. Spend 0 ms of the frame's wait
-                // budget so normal pipelines keep the full budget.
+            // A blob load is done within the short wait; a compile is not,
+            // and its draws are skipped until a worker has made it.
+            wait_budgeted(p, frame, PLAY_SKIP_WAIT);
+            if p.made.get().is_none() {
+                boost_maker(p);
+                note_play_skip(p, frame);
+                return None;
             }
-            BudgetedWait::Wait(budget) => {
-                wait_budgeted(p, frame, budget);
-                if p.made.get().is_none() {
-                    // This pipeline has now lost a draw to the budget once;
-                    // the next ask waits in full (below), so an unknown
-                    // one-time draw can only be lost once, never forever.
-                    p.dropped_once.store(true, Ordering::Relaxed);
+        } else {
+            match budgeted_wait(
+                p.lasting(),
+                p.base.is_some(),
+                p.dropped_once.load(Ordering::Relaxed),
+                pipeline_wait_budget(),
+                quad_variant_waits(),
+            ) {
+                BudgetedWait::SkipQuadVariant => {
+                    // `quad_mask` variant: `draw::State::quad_pipeline` seamlessly falls
+                    // back to the already-compiled `base` pipeline while workers compile
+                    // this variant in the background. Spend 0 ms of the frame's wait
+                    // budget so normal pipelines keep the full budget.
                 }
-            }
-            BudgetedWait::DefaultPath => {
-                if waits_for_all() {
-                    wait_for(p, frame);
-                } else {
-                    wait(p, frame);
-                    if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
-                        wait_lasting(p, frame);
+                BudgetedWait::Wait(budget) => {
+                    wait_budgeted(p, frame, budget);
+                    if p.made.get().is_none() {
+                        // This pipeline has now lost a draw to the budget once;
+                        // the next ask waits in full (below), so an unknown
+                        // one-time draw can only be lost once, never forever.
+                        p.dropped_once.store(true, Ordering::Relaxed);
+                    }
+                }
+                BudgetedWait::DefaultPath => {
+                    if waits_for_all() {
+                        wait_for(p, frame);
+                    } else {
+                        wait(p, frame);
+                        if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
+                            wait_lasting(p, frame);
+                        }
                     }
                 }
             }
         }
     }
-    p.made.get()?.as_ref()
+    let made = p.made.get()?.as_ref();
+    if p.skipped_in_play.load(Ordering::Relaxed) && p.skipped_in_play.swap(false, Ordering::Relaxed) {
+        note_drawn_after_skip(p, frame);
+    }
+    made
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -729,6 +819,80 @@ fn budgeted_wait(
         Some(_) if !lasting && is_quad_variant => BudgetedWait::SkipQuadVariant,
         Some(d) if !lasting && !dropped_once => BudgetedWait::Wait(d),
         _ => BudgetedWait::DefaultPath,
+    }
+}
+
+/// How long a draw in play waits for its pipeline before it is skipped
+/// ([`skips_until_made`]): a load from its blob takes a few milliseconds
+/// (193 in one run's play, 410 ms in all, the longest 178 ms), a compile
+/// on the AMD driver a third of a second to 2.4 s.
+const PLAY_SKIP_WAIT: Duration = Duration::from_millis(50);
+
+/// How long after the render phases are built ([`PHASES_DONE_MS`]) draws
+/// still wait in full: the world's first frames draw what the title sets
+/// up once and carries from frame to frame (the sky's and the lights'
+/// caches), lost for good if dropped ([`waits_for_all`]).
+const PLAY_SETTLE_MS: u64 = 60_000;
+
+/// When (host ms, at least 1) the render phases were built; 0 until then.
+static PHASES_DONE_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a draw in play skips its graphics pipeline that is not made
+/// yet, after [`PLAY_SKIP_WAIT`], until a worker has made it, instead of
+/// holding the frame for the whole compile. AMD only: one run on an
+/// RX 7800 XT held the world 7 times for new pipelines in 93 minutes, each
+/// a driver compile of 0.3 to 2.4 s by a worker that took it 20 to 100 ms
+/// before the draw asked (none a refused blob, none translation). Never
+/// while the title is held, before the render phases are built or in the
+/// [`PLAY_SETTLE_MS`] after, and never for a lasting pipeline or a quad
+/// mask variant (each has its own path in [`ready`]).
+fn skips_until_made(amd: bool, phases_done_ms: u64, now_ms: u64, holding: bool, lasting: bool, quad: bool) -> bool {
+    amd && !holding
+        && !lasting
+        && !quad
+        && phases_done_ms != 0
+        && now_ms.saturating_sub(phases_done_ms) >= PLAY_SETTLE_MS
+}
+
+/// Draws skipped in play ([`skips_until_made`]), and the pipelines they
+/// were skipped for.
+static PLAY_SKIPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// A draw was skipped for `p` ([`skips_until_made`]): said at its first
+/// skip, for the first 16 pipelines and then at each power of two.
+fn note_play_skip(p: &Pending, frame: u64) {
+    PLAY_SKIPS[0].fetch_add(1, Ordering::Relaxed);
+    if p.skipped_in_play.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let nth = PLAY_SKIPS[1].fetch_add(1, Ordering::Relaxed) + 1;
+    if nth <= 16 || nth.is_power_of_two() {
+        tracing::info!(
+            nth,
+            frame,
+            pso = %p.key(),
+            shaders = ?p.shaders,
+            draws_skipped_total = PLAY_SKIPS[0].load(Ordering::Relaxed),
+            "pipeline: a draw in play is skipped until a worker has made its pipeline (AMD)"
+        );
+    }
+}
+
+/// `p`, skipped in play, is drawn again: how many frames since it was
+/// first asked for, and what its make took.
+fn note_drawn_after_skip(p: &Pending, frame: u64) {
+    let nth = PLAY_SKIPS[1].load(Ordering::Relaxed);
+    if nth <= 16 || nth.is_power_of_two() {
+        let asked = p.asked.load(Ordering::Relaxed);
+        let report = *p.report.lock().unwrap_or_else(|e| e.into_inner());
+        tracing::info!(
+            frames_skipped = frame.saturating_sub(asked),
+            pso = %p.key(),
+            maker_took_ms = format_args!("{:.1}", report.map_or(0.0, |r| r.took.as_secs_f64() * 1e3)),
+            maker_created = report.and_then(|r| r.creation).map_or("unknown", |c| c.how.label()),
+            draws_skipped_total = PLAY_SKIPS[0].load(Ordering::Relaxed),
+            "pipeline: a pipeline skipped in play is made and drawn again"
+        );
     }
 }
 
@@ -931,6 +1095,11 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         let nth = SAID.fetch_add(1, Ordering::Relaxed) + 1;
         if nth <= 16 || nth.is_power_of_two() {
             let (from_blob, compiled) = super::blobs::in_play_counts();
+            // What the make this thread waited for took and did (the
+            // in-play counts below are title threads' makes only).
+            let report = *p.report.lock().unwrap_or_else(|e| e.into_inner());
+            let (maker_began_ms, maker_took_ms, maker_translation_ms, maker_driver_ms, maker_created) =
+                report.map_or((0.0, 0.0, 0.0, 0.0, "unknown"), |r| r.fields(started));
             tracing::info!(
                 ms = waited.as_millis() as u64,
                 made_by_this_thread = here,
@@ -950,6 +1119,13 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
                 compiled_driver_ms = format_args!("{:.1}", compiled.total_ms),
                 compiled_longest_ms = format_args!("{:.1}", compiled.longest_ms),
                 blocked_ms_total = format_args!("{:.3}", blocked_ms()),
+                maker_worker = report.map(|r| r.by_worker),
+                maker_asked_at_start = report.map(|r| r.asked),
+                maker_began_after_wait_ms = format_args!("{maker_began_ms:.1}"),
+                maker_took_ms = format_args!("{maker_took_ms:.1}"),
+                maker_translation_ms = format_args!("{maker_translation_ms:.1}"),
+                maker_driver_ms = format_args!("{maker_driver_ms:.1}"),
+                maker_created,
                 "pipeline: a draw or dispatch waited for its pipeline in play"
             );
         }
@@ -1165,7 +1341,7 @@ fn claim(p: &Pending) -> bool {
 /// ([`super::blobs::in_play`]).
 fn make_here(p: &Pending) {
     HERE_NOW.fetch_add(1, Ordering::Relaxed);
-    super::blobs::in_play(|| p.make());
+    super::blobs::in_play(|| p.make_reported(false));
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
     finished();
@@ -1612,6 +1788,7 @@ pub fn wait_until_all_made() {
     }
     AT_PHASES.store(false, Ordering::Relaxed);
     PHASES_DONE.store(true, Ordering::Relaxed);
+    let _ = PHASES_DONE_MS.compare_exchange(0, crate::host::now_ms().max(1), Ordering::Relaxed, Ordering::Relaxed);
     tracing::info!(
         queued_at_its_start = waiting,
         ms = began.elapsed().as_millis() as u64,
@@ -2390,7 +2567,7 @@ fn spawn_worker_slot(hold_role: Option<(usize, usize)>) -> bool {
                 // returns: `lost` accounts for what follows for it.
                 let _making = Making::new(&p.maker, worker_id(slot));
                 let _compile = Compile::begin(slot, &p);
-                p.make();
+                p.make_reported(true);
             }
             BUSY.fetch_sub(1, Ordering::Relaxed);
             // Raised by a waiter: only the worker sets itself back, at its
@@ -3038,6 +3215,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_make_report_says_when_the_make_began_relative_to_the_wait() {
+        let wait = Instant::now();
+        let before = MakeReport {
+            began: wait - Duration::from_millis(40),
+            took: Duration::from_millis(1500),
+            translation: Duration::from_millis(1200),
+            creation: Some(super::super::blobs::Creation {
+                how: super::super::blobs::CreatedHow::Blob,
+                driver: Duration::from_millis(90),
+            }),
+            by_worker: true,
+            asked: false,
+        };
+        let (began, took, translation, driver, how) = before.fields(wait);
+        assert!((began + 40.0).abs() < 0.5, "began before the wait: negative, {began}");
+        assert!((took - 1500.0).abs() < 0.5);
+        assert!((translation - 1200.0).abs() < 0.5);
+        assert!((driver - 90.0).abs() < 0.5);
+        assert_eq!(how, "blob");
+        let after = MakeReport { began: wait + Duration::from_millis(7), creation: None, ..before };
+        let (began, _, _, driver, how) = after.fields(wait);
+        assert!((began - 7.0).abs() < 0.5);
+        assert_eq!((driver, how), (0.0, "none"));
+    }
+
+    #[test]
     fn the_world_load_marks_at_most_its_cap_and_none_when_commit_is_low() {
         assert!(world_load_may_mark(0, false));
         assert!(world_load_may_mark(WORLD_LOAD_MAX - 1, false));
@@ -3400,6 +3603,28 @@ mod tests {
         assert!(!keeps_quad_variant(true, true));
         assert!(!keeps_quad_variant(false, false));
         assert!(!keeps_quad_variant(false, true));
+    }
+
+    #[test]
+    fn draws_in_play_skip_a_pipeline_being_made_only_on_amd_after_the_world_settles() {
+        let done = 10_000;
+        let settled = done + PLAY_SETTLE_MS;
+        // AMD, in play past the settling time: a plain graphics pipeline is skipped.
+        assert!(skips_until_made(true, done, settled, false, false, false));
+        assert!(skips_until_made(true, done, settled + 3_600_000, false, false, false));
+        // Not on other cards: NVIDIA keeps waiting for every pipeline.
+        assert!(!skips_until_made(false, done, settled, false, false, false));
+        // Not before the render phases are built, nor in the world's first frames.
+        assert!(!skips_until_made(true, 0, settled, false, false, false));
+        assert!(!skips_until_made(true, done, settled - 1, false, false, false));
+        assert!(!skips_until_made(true, done, done, false, false, false));
+        // Not while the title is held at its menu.
+        assert!(!skips_until_made(true, done, settled, true, false, false));
+        // Never a lasting pipeline (compute, the decoration bake) or a quad mask variant.
+        assert!(!skips_until_made(true, done, settled, false, true, false));
+        assert!(!skips_until_made(true, done, settled, false, false, true));
+        // A clock behind the phases' time is not in play yet.
+        assert!(!skips_until_made(true, done, done - 1, false, false, false));
     }
 
     #[test]
